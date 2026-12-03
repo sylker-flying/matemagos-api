@@ -145,14 +145,17 @@ function toPgPlaceholders(sql) {
   });
 }
 
-async function query(sql, params = []) {
-  const result = await pool.query(toPgPlaceholders(sql), params);
+function toQueryResult(result) {
   return {
     rows: result.rows,
     rowCount: Number(result.rowCount || 0),
     affectedRows: Number(result.rowCount || 0),
     insertId: result.rows[0]?.id ?? null
   };
+}
+
+async function query(sql, params = []) {
+  return toQueryResult(await pool.query(toPgPlaceholders(sql), params));
 }
 
 async function findAlunoByMatricula(matricula, selectClause = "*") {
@@ -708,9 +711,10 @@ function parseDirectionId(value) {
   return id;
 }
 
-// The direction a match or answer was played under, if it really applies to this student and game.
+// The direction a match or answer was played under, if it really applies to this student and game
+// at the time it was played (idade: seconds ago; matches played offline arrive later).
 // An outdated or unknown direction is not an error: the row is stored without it.
-async function resolveDirection(rawId, matricula) {
+async function resolveDirection(rawId, matricula, idade = 0) {
   const id = parseDirectionId(rawId);
   if (id === null || !(await hasDirectionSchema())) {
     return null;
@@ -722,10 +726,10 @@ async function resolveDirection(rawId, matricula) {
       WHERE d.id = ?
         AND d.ativo
         AND (d.jogo IS NULL OR d.jogo = ?)
-        AND d.inicio <= now()
-        AND now() < d.fim + interval '${DIRECTION_GRACE}'
+        AND d.inicio <= now() - make_interval(secs => ?)
+        AND now() - make_interval(secs => ?) < d.fim + interval '${DIRECTION_GRACE}'
       LIMIT 1`,
-    [matricula, id, GAME_CODE]
+    [matricula, id, GAME_CODE, idade, idade]
   );
   return result.rowCount > 0 ? id : null;
 }
@@ -838,6 +842,134 @@ app.get("/torneios/:id/ranking", async (req, res) => {
 });
 
 // POST /partidas — record a new match result
+// Matches played offline reach the API later, together with their answers, in one POST /partidas:
+//   envio_id     uuid made by the game. A match sent again (the reply was lost on the way) is
+//                recognised and not stored twice (flying.partidas.envio, migration 20261203_envio_partidas.sql).
+//   idade        seconds since the match ended, by the device's own clock (so a wrong clock does not
+//                matter); the match and its answers are dated then, not when they arrive.
+//   habilidades  the answers of the match, the same fields as POST /habilidades without matricula.
+// The match and its answers are stored in one transaction: all or nothing. Older builds send none of
+// these and post the answers to /habilidades one by one, as before.
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_IDADE_SECONDS = 365 * 24 * 60 * 60;
+const MAX_HABILIDADES_POR_PARTIDA = 200;
+
+function parseEnvioId(value) {
+  if (value === undefined || value === null || String(value).trim() === "") {
+    return null;
+  }
+  const envio = String(value).trim().toLowerCase();
+  if (!UUID_PATTERN.test(envio)) {
+    throw new HttpError(400, "envio_id must be a uuid");
+  }
+  return envio;
+}
+
+function parseIdade(value) {
+  if (value === undefined || value === null || String(value).trim() === "") {
+    return 0;
+  }
+  const idade = Number(value);
+  if (!Number.isFinite(idade) || idade < 0 || idade > MAX_IDADE_SECONDS) {
+    throw new HttpError(400, `idade must be a number of seconds between 0 and ${MAX_IDADE_SECONDS}`);
+  }
+  return Math.round(idade);
+}
+
+// Until migration 20261203_envio_partidas.sql runs, envio_id is accepted but not checked for repeats.
+let envioSchema = { checkedAt: 0, ready: false };
+
+async function hasEnvioSchema() {
+  if (Date.now() - envioSchema.checkedAt < DIRECTION_SCHEMA_TTL_MS) {
+    return envioSchema.ready;
+  }
+  const result = await query(
+    `SELECT EXISTS (SELECT 1 FROM information_schema.columns
+                     WHERE table_schema = current_schema() AND table_name = 'partidas' AND column_name = 'envio') AS ready`
+  );
+  envioSchema = { checkedAt: Date.now(), ready: Boolean(result.rows[0]?.ready) };
+  return envioSchema.ready;
+}
+
+// Runs fn(db) in a transaction; db has the same signature as query().
+async function withTransaction(fn) {
+  const client = await pool.connect();
+  const db = async (sql, params = []) => toQueryResult(await client.query(toPgPlaceholders(sql), params));
+  try {
+    await client.query("BEGIN");
+    const result = await fn(db);
+    await client.query("COMMIT");
+    return result;
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+// Validates one answer (POST /habilidades, or an item of POST /partidas) and resolves its origin and direction.
+async function parseSkillAnswer(body, matricula, idade) {
+  const habilidade = typeof body.habilidade === "string" ? body.habilidade.trim().toUpperCase() : "";
+  if (!habilidade) {
+    throw new HttpError(400, "habilidade is required");
+  }
+
+  const tentativas = parseNonNegativeInt(body.tentativas, "tentativas") ?? 0;
+  const acertos = parseNonNegativeInt(body.acertos, "acertos") ?? 0;
+  if (acertos > tentativas) {
+    throw new HttpError(400, "acertos must not exceed tentativas");
+  }
+
+  const performanceRaw = body.performance !== undefined && body.performance !== null
+    ? Number(body.performance)
+    : 0;
+  if (Number.isNaN(performanceRaw) || performanceRaw < 0 || performanceRaw > 1) {
+    throw new HttpError(400, "performance must be a number between 0 and 1");
+  }
+  const performance = Math.round(performanceRaw * 10000) / 10000;
+
+  const { origem, questaoId, gerador } = await resolveQuestionOrigin(body);
+  const direcionamentoId = await resolveDirection(body.direcionamento_id, matricula, idade);
+  return { habilidade, tentativas, acertos, performance, origem, questaoId, gerador, direcionamentoId };
+}
+
+// One row per skill per match: flying.habilidades is an event log, and atualizado_em is the event
+// time (idade seconds ago). performance is received as 0–1 and stored as 0–100.
+async function insertSkillAnswer(db, matricula, answer, idade) {
+  const withDirection = await hasDirectionSchema();
+  const columns = ["matricula", "habilidade", "performance", "tentativas", "acertos", "jogo", "origem", "questao_id", "gerador"];
+  const values = [
+    matricula, answer.habilidade, Math.round(answer.performance * 10000) / 100, answer.tentativas, answer.acertos,
+    GAME_CODE, answer.origem, answer.questaoId, answer.gerador
+  ];
+  if (withDirection) {
+    columns.push("direcionamento_id");
+    values.push(answer.direcionamentoId);
+  }
+  const result = await db(
+    `INSERT INTO habilidades (${columns.join(", ")}, atualizado_em)
+     VALUES (${columns.map(() => "?").join(", ")}, now() - make_interval(secs => ?))
+     RETURNING id`,
+    [...values, idade]
+  );
+  return result.insertId;
+}
+
+function writeErrorStatus(error) {
+  if (error instanceof HttpError) {
+    return { status: error.status, message: error.message };
+  }
+  if (/must be a non-negative integer/.test(error.message)) {
+    return { status: 400, message: error.message };
+  }
+  // 23503: questao_id not in flying.questoes, or matricula not in alunos.
+  if (error.code === "23503") {
+    return { status: 400, message: error.constraint === "habilidades_questao_fk" ? "questao_id not found" : "matricula not found" };
+  }
+  return { status: 500, message: error.message };
+}
+
 app.post("/partidas", async (req, res) => {
   try {
     const body = req.body || {};
@@ -872,31 +1004,75 @@ app.post("/partidas", async (req, res) => {
     const pvp     = body.pvp     ? 1 : 0;
     // Points earned in this match (the same amount the game adds to alunos.pontos); older builds omit it.
     const pontos = parseNonNegativeInt(body.pontos, "pontos");
-    const direcionamentoId = await resolveDirection(body.direcionamento_id, matricula);
+    const idade = parseIdade(body.idade);
+    const envio = parseEnvioId(body.envio_id);
 
-    const result = (await hasDirectionSchema())
-      ? await query(
-          `INSERT INTO partidas (matricula, duracao, questoes, acertos, tempo, vitoria, pvp, jogo, pontos, direcionamento_id)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          RETURNING id`,
-          [matricula, duracao, questoes, acertos, tempo, vitoria, pvp, GAME_CODE, pontos, direcionamentoId]
-        )
-      : await query(
-          `INSERT INTO partidas (matricula, duracao, questoes, acertos, tempo, vitoria, pvp, jogo)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-          RETURNING id`,
-          [matricula, duracao, questoes, acertos, tempo, vitoria, pvp, GAME_CODE]
-        );
+    const rawAnswers = body.habilidades ?? [];
+    if (!Array.isArray(rawAnswers)) {
+      return res.status(400).json({ message: "habilidades must be a list" });
+    }
+    if (rawAnswers.length > MAX_HABILIDADES_POR_PARTIDA) {
+      return res.status(400).json({ message: `habilidades must have at most ${MAX_HABILIDADES_POR_PARTIDA} items` });
+    }
+    // Checked before the transaction: one invalid answer refuses the whole match.
+    const answers = [];
+    for (const [i, item] of rawAnswers.entries()) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
+        return res.status(400).json({ message: `habilidades[${i}] must be an object` });
+      }
+      try {
+        answers.push(await parseSkillAnswer(item, matricula, idade));
+      } catch (error) {
+        const { status, message } = writeErrorStatus(error);
+        return res.status(status).json({ message: `habilidades[${i}]: ${message}` });
+      }
+    }
 
-    return res.status(201).json({ id: result.insertId, matricula, pontos, direcionamento_id: direcionamentoId });
+    const direcionamentoId = await resolveDirection(body.direcionamento_id, matricula, idade);
+    const withDirection = await hasDirectionSchema();
+    const withEnvio = envio !== null && (await hasEnvioSchema());
+
+    const outcome = await withTransaction(async (db) => {
+      const columns = ["matricula", "duracao", "questoes", "acertos", "tempo", "vitoria", "pvp", "jogo"];
+      const values = [matricula, duracao, questoes, acertos, tempo, vitoria, pvp, GAME_CODE];
+      if (withDirection) {
+        columns.push("pontos", "direcionamento_id");
+        values.push(pontos, direcionamentoId);
+      }
+      if (withEnvio) {
+        columns.push("envio");
+        values.push(envio);
+      }
+      const inserted = await db(
+        `INSERT INTO partidas (${columns.join(", ")}, data)
+         VALUES (${columns.map(() => "?").join(", ")}, now() - make_interval(secs => ?))
+         ${withEnvio ? "ON CONFLICT (envio) DO NOTHING" : ""}
+         RETURNING id`,
+        [...values, idade]
+      );
+      if (inserted.rowCount === 0) {
+        // Sent before: the match and its answers are already stored.
+        const existing = await db("SELECT id FROM partidas WHERE envio = ?", [envio]);
+        return { id: existing.rows[0]?.id ?? null, duplicado: true, habilidades: 0 };
+      }
+      for (const answer of answers) {
+        await insertSkillAnswer(db, matricula, answer, idade);
+      }
+      return { id: inserted.insertId, duplicado: false, habilidades: answers.length };
+    });
+
+    return res.status(outcome.duplicado ? 200 : 201).json({
+      id: outcome.id,
+      matricula,
+      pontos,
+      direcionamento_id: direcionamentoId,
+      envio_id: envio,
+      duplicado: outcome.duplicado,
+      habilidades: outcome.habilidades
+    });
   } catch (error) {
-    if (error instanceof HttpError) {
-      return res.status(error.status).json({ message: error.message });
-    }
-    if (/must be a non-negative integer/.test(error.message)) {
-      return res.status(400).json({ message: error.message });
-    }
-    return res.status(500).json({ message: error.message });
+    const { status, message } = writeErrorStatus(error);
+    return res.status(status).json({ message });
   }
 });
 
@@ -927,77 +1103,35 @@ app.get("/partidas", async (req, res) => {
   }
 });
 
-// POST /habilidades — record skill performance from a match
+// POST /habilidades — record one skill performance of a match (builds that do not send
+// the answers with the match in POST /partidas).
 app.post("/habilidades", async (req, res) => {
   try {
     const body = req.body || {};
     const matricula = normalizeMatricula(body);
-    const habilidade = typeof body.habilidade === "string" ? body.habilidade.trim().toUpperCase() : "";
-
     if (!matricula) {
       return res.status(400).json({ message: "matricula is required" });
     }
 
-    if (!habilidade) {
-      return res.status(400).json({ message: "habilidade is required" });
-    }
-
-    const tentativas = parseNonNegativeInt(body.tentativas, "tentativas") ?? 0;
-    const acertos = parseNonNegativeInt(body.acertos, "acertos") ?? 0;
-    if (acertos > tentativas) {
-      return res.status(400).json({ message: "acertos must not exceed tentativas" });
-    }
-
-    const performanceRaw = body.performance !== undefined && body.performance !== null 
-      ? Number(body.performance) 
-      : 0;
-    
-    if (Number.isNaN(performanceRaw) || performanceRaw < 0 || performanceRaw > 1) {
-      return res.status(400).json({ message: "performance must be a number between 0 and 1" });
-    }
-
-    const performance = Math.round(performanceRaw * 10000) / 10000;
-    const { origem, questaoId, gerador } = await resolveQuestionOrigin(body);
-    const direcionamentoId = await resolveDirection(body.direcionamento_id, matricula);
-
-    // One row per skill per match: flying.habilidades is an event log, and
-    // atualizado_em (set by its default) is the event time. performance is
-    // received as 0–1 and stored as 0–100.
-    const result = (await hasDirectionSchema())
-      ? await query(
-          `INSERT INTO habilidades (matricula, habilidade, performance, tentativas, acertos, jogo, origem, questao_id, gerador, direcionamento_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-           RETURNING id`,
-          [matricula, habilidade, Math.round(performance * 10000) / 100, tentativas, acertos, GAME_CODE, origem, questaoId, gerador, direcionamentoId]
-        )
-      : await query(
-          `INSERT INTO habilidades (matricula, habilidade, performance, tentativas, acertos, jogo, origem, questao_id, gerador)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-           RETURNING id`,
-          [matricula, habilidade, Math.round(performance * 10000) / 100, tentativas, acertos, GAME_CODE, origem, questaoId, gerador]
-        );
+    const idade = parseIdade(body.idade);
+    const answer = await parseSkillAnswer(body, matricula, idade);
+    const id = await insertSkillAnswer(query, matricula, answer, idade);
 
     return res.status(201).json({
-      id: result.insertId,
+      id,
       matricula,
-      habilidade,
-      tentativas,
-      acertos,
-      performance,
-      origem,
-      questao_id: questaoId,
-      gerador,
-      direcionamento_id: direcionamentoId
+      habilidade: answer.habilidade,
+      tentativas: answer.tentativas,
+      acertos: answer.acertos,
+      performance: answer.performance,
+      origem: answer.origem,
+      questao_id: answer.questaoId,
+      gerador: answer.gerador,
+      direcionamento_id: answer.direcionamentoId
     });
   } catch (error) {
-    if (error instanceof HttpError) {
-      return res.status(error.status).json({ message: error.message });
-    }
-    // 23503: questao_id not in flying.questoes (or matricula not in alunos).
-    if (error.code === "23503") {
-      return res.status(400).json({ message: error.constraint === "habilidades_questao_fk" ? "questao_id not found" : "matricula not found" });
-    }
-    return res.status(500).json({ message: error.message });
+    const { status, message } = writeErrorStatus(error);
+    return res.status(status).json({ message });
   }
 });
 

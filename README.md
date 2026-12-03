@@ -211,6 +211,22 @@ curl -X POST http://localhost:8080/habilidades \
   -d '{"matricula":"20260001","habilidade":"EF05MA03","tentativas":3,"acertos":2,"performance":0.6667,"gerador":"fracoes-v1"}'
 ```
 
+### Match with its answers, sent later (`POST /partidas`)
+
+The game keeps every finished match on the device and sends it when there is network, offline play included. It sends the match fields as before plus:
+
+- `envio_id`: a uuid made by the game. If the reply is lost and the game sends the same match again, the API answers `200` with `"duplicado": true` and stores nothing (`flying.partidas.envio`, unique; Sabido `migrations/20261203_envio_partidas.sql`). A new match answers `201`. Before that migration the field is accepted but repeats are not detected;
+- `idade`: seconds since the match ended, measured on the device (a wrong device clock does not matter). `partidas.data` and the answers' `habilidades.atualizado_em` are set to that time, and a direction counts if it applied then. 0 to 1 year;
+- `habilidades`: the answers of the match, each with the fields of `POST /habilidades` without `matricula` (at most 200).
+
+The match and its answers are stored in one transaction: an invalid answer refuses the whole match (`400`, message starting with `habilidades[i]`). The game drops a match the API refuses with a 4xx and keeps it for another try when the API cannot be reached or answers 5xx. Older builds send none of these fields and post the answers to `/habilidades`, which also accepts `idade`.
+
+```bash
+curl -X POST http://localhost:8080/partidas \
+  -H "Content-Type: application/json" \
+  -d '{"matricula":"20260001","envio_id":"8a6c1c1e-6a4e-4b8e-9d1e-2f0c4a1b7e55","idade":5400,"questoes":5,"acertos":4,"duracao":95.5,"tempo":6.2,"vitoria":true,"pvp":false,"pontos":0,"habilidades":[{"habilidade":"EF06MA03","tentativas":3,"acertos":2,"performance":0.6667,"questao_codigo":"SAEB13-28888"}]}'
+```
+
 ### Directions from Sabido interventions (`GET /direcionamentos/:matricula`)
 
 Teachers and managers create pedagogical interventions in Sabido; the game actions (missions and small class or school tournaments) are published to `flying.direcionamentos`. Requires `migrations/20261127_direcionamentos.sql` (Sabido repository). Before it runs, the route returns `[]` and the fields below are ignored.
@@ -259,4 +275,4 @@ curl -i -H 'If-None-Match: "<versao>"' http://localhost:8080/questoes/pacote
 TEST_DATABASE_URL=postgresql://... npm test
 ```
 
-Use a disposable copy of the Flying database with the directions migration applied: the tests write and remove rows. `test/questoes.test.js` (question pack and `questao_codigo`) only needs the current `flying` schema: `pg_dump --schema-only -n flying` of the real database is enough.
+Use a disposable copy of the Flying database with the directions migration applied: the tests write and remove rows. `test/questoes.test.js` (question pack and `questao_codigo`) and `test/partidas.test.js` (matches sent later; needs `20261203_envio_partidas.sql`) only need the current `flying` schema: `pg_dump --schema-only -n flying` of the real database is enough.
