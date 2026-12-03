@@ -150,7 +150,7 @@ curl http://localhost:8080/health
 - `PUT /device-id/reset`
 - `POST /partidas`, `GET /partidas`
 - `POST /habilidades`
-- `GET /questoes/random`
+- `GET /questoes/pacote`, `GET /questoes/random`
 - `GET /leaderboard/top`, `GET /leaderboard/rank/:matricula`
 - `GET /direcionamentos/:matricula`
 - `GET /torneios/:id/ranking?matricula=`
@@ -199,7 +199,8 @@ curl -X PUT http://localhost:8080/alunos/20260001/stats \
 
 One row per BNCC code and question source in a match. `jogo` is set by the API (`GAME_CODE`, default `matemagos`, must exist in `flying.jogos`). Send at most one of:
 
-- `questao_id`: the bank question answered (`flying.questoes.id`, as returned by `GET /questoes/random`) → `origem = acervo`;
+- `questao_codigo`: the bank question answered (`flying.questoes.codigo_externo`, as in `GET /questoes/pacote`) → `origem = acervo`. The API looks up the current id, so it keeps working when the bank is reloaded and ids change. A code no longer in the bank (an old local copy) stores the answer without origin instead of failing. If `questao_id` is sent too, the code wins;
+- `questao_id`: the bank question answered (`flying.questoes.id`, as returned by `GET /questoes/random`) → `origem = acervo`. Kept for older builds; an unknown id is refused;
 - `gerador`: the game's generator and version (e.g. `fracoes-v1`, lowercase) → `origem = gerada`.
 
 Older game builds send neither and the row is stored without origin. Requires `sql/11_jogo_e_origem_das_respostas.sql`.
@@ -241,10 +242,21 @@ It returns `torneio`, `alunos` (posicao, nome, equipe, partidas, vitorias, ponto
 
 Bank questions can be filtered by BNCC code: `GET /questoes/random?bncc=EF05MA08,EF05MA03`.
 
+### Question pack (`GET /questoes/pacote`)
+
+The whole question bank in one JSON, for the game to keep locally and play offline: `{ "versao", "total", "questoes": [ { id, codigo, questao, alternativas, resposta, imagem, bncc, contexto, disciplina, etapa } ] }`. `alternativas` holds only the wrong options and `resposta` the right one.
+
+`versao` is a hash of the content and also goes in the `ETag` header. Send it back in `If-None-Match`: an unchanged bank answers `304` with no body. Any edit, addition or removal of a question changes it. With `Accept-Encoding: gzip` the body is gzipped (the whole bank is under 20 KB that way).
+
+```bash
+curl -i --compressed http://localhost:8080/questoes/pacote
+curl -i -H 'If-None-Match: "<versao>"' http://localhost:8080/questoes/pacote
+```
+
 ### Tests
 
 ```bash
 TEST_DATABASE_URL=postgresql://... npm test
 ```
 
-Use a disposable copy of the Flying database with the directions migration applied: the tests write and remove rows.
+Use a disposable copy of the Flying database with the directions migration applied: the tests write and remove rows. `test/questoes.test.js` (question pack and `questao_codigo`) only needs the current `flying` schema: `pg_dump --schema-only -n flying` of the real database is enough.

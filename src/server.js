@@ -3,6 +3,7 @@ const cors = require("cors");
 const helmet = require("helmet");
 const dotenv = require("dotenv");
 const crypto = require("crypto");
+const zlib = require("zlib");
 const { Pool } = require("pg");
 
 dotenv.config();
@@ -644,6 +645,31 @@ function parseQuestionOrigin(body) {
   return { origem: null, questaoId: null, gerador: null };
 }
 
+const QUESTION_CODE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/;
+
+// Games with a local copy of the bank send questao_codigo (flying.questoes.codigo_externo), which
+// stays the same when the bank is reloaded, while ids may change. The code wins over questao_id.
+// A code no longer in the bank (an old cached copy) does not lose the answer: it is stored
+// without origin, counted only by its BNCC skill, like answers recorded before origins existed.
+async function resolveQuestionOrigin(body) {
+  const rawCode = typeof body.questao_codigo === "string" ? body.questao_codigo.trim() : "";
+  if (!rawCode) {
+    return parseQuestionOrigin(body);
+  }
+  if (!QUESTION_CODE_PATTERN.test(rawCode)) {
+    throw new HttpError(400, "questao_codigo must be letters, digits, '.', '_' or '-' (up to 100)");
+  }
+  if (typeof body.gerador === "string" && body.gerador.trim()) {
+    throw new HttpError(400, "send either questao_codigo or gerador, not both");
+  }
+  const result = await query("SELECT id FROM questoes WHERE codigo_externo = ? LIMIT 1", [rawCode]);
+  if (result.rowCount === 0) {
+    console.warn(`questao_codigo ${rawCode} not in the bank: answer stored without origin`);
+    return { origem: null, questaoId: null, gerador: null };
+  }
+  return { origem: "acervo", questaoId: Number(result.rows[0].id), gerador: null };
+}
+
 class HttpError extends Error {
   constructor(status, message) {
     super(message);
@@ -931,7 +957,7 @@ app.post("/habilidades", async (req, res) => {
     }
 
     const performance = Math.round(performanceRaw * 10000) / 10000;
-    const { origem, questaoId, gerador } = parseQuestionOrigin(body);
+    const { origem, questaoId, gerador } = await resolveQuestionOrigin(body);
     const direcionamentoId = await resolveDirection(body.direcionamento_id, matricula);
 
     // One row per skill per match: flying.habilidades is an event log, and
@@ -971,6 +997,45 @@ app.post("/habilidades", async (req, res) => {
     if (error.code === "23503") {
       return res.status(400).json({ message: error.constraint === "habilidades_questao_fk" ? "questao_id not found" : "matricula not found" });
     }
+    return res.status(500).json({ message: error.message });
+  }
+});
+
+// GET /questoes/pacote — the whole question bank in one JSON, for the game to keep locally.
+// The game ships with a copy and asks again when online, sending its version in If-None-Match:
+// an unchanged bank answers 304 with no body. The version is a hash of the content, so any edit,
+// addition or removal of a question changes it. Gzipped when the client accepts it.
+app.get("/questoes/pacote", async (req, res) => {
+  try {
+    const result = await query(`
+      SELECT id::text AS id, codigo_externo AS codigo, questao, alternativas, resposta, imagem, bncc,
+             contexto, disciplina, etapa
+        FROM questoes
+       ORDER BY codigo_externo NULLS LAST, id
+    `);
+    const questoes = JSON.stringify(result.rows);
+    const versao = crypto.createHash("sha256").update(questoes).digest("hex").slice(0, 16);
+    const etag = `"${versao}"`;
+
+    res.set("ETag", etag);
+    res.set("Cache-Control", "no-cache");
+    res.set("Vary", "Accept-Encoding");
+
+    const sent = String(req.headers["if-none-match"] || "")
+      .split(",")
+      .map((tag) => tag.trim().replace(/^W\//, ""));
+    if (sent.includes(etag)) {
+      return res.status(304).end();
+    }
+
+    const body = Buffer.from(`{"versao":"${versao}","total":${result.rowCount},"questoes":${questoes}}`);
+    res.type("application/json; charset=utf-8");
+    if (/\bgzip\b/.test(String(req.headers["accept-encoding"] || ""))) {
+      res.set("Content-Encoding", "gzip");
+      return res.send(zlib.gzipSync(body));
+    }
+    return res.send(body);
+  } catch (error) {
     return res.status(500).json({ message: error.message });
   }
 });
