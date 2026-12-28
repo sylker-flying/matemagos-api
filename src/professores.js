@@ -1,0 +1,185 @@
+// Teacher login by email: POST /professores/codigo sends a 6-digit code, POST /professores/login checks it.
+// Requires sql/12_codigos_acesso_servidores.sql, RESEND_API_KEY and EMAIL_FROM.
+const crypto = require("crypto");
+
+const CODE_MINUTES = 10;
+const MAX_ATTEMPTS = 5;
+// Slightly under the minute the game counts, so its timer never ends before ours.
+const RESEND_SECONDS = 55;
+const MAX_CODES_PER_HOUR = 5;
+// Per IP and route. High because a whole school can share one address.
+const IP_WINDOW_MS = 15 * 60 * 1000;
+const MAX_REQUESTS_PER_IP = 60;
+
+const hashCode = (servidorId, codigo) =>
+  crypto.createHash("sha256").update(`${servidorId}:${codigo}`).digest("hex");
+
+const normalizeEmail = (value) => {
+  const email = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return email.length <= 254 && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) ? email : null;
+};
+
+// In memory: enough for one instance, and a restart only resets the counters.
+function ipLimiter() {
+  const hits = new Map();
+  return (req, res, next) => {
+    const now = Date.now();
+    // Railway's proxy sends the client address in X-Real-IP.
+    const ip = req.get("x-real-ip") || req.ip;
+    let entry = hits.get(ip);
+    if (!entry || entry.until <= now) {
+      for (const [key, value] of hits) if (value.until <= now) hits.delete(key);
+      entry = { count: 0, until: now + IP_WINDOW_MS };
+      hits.set(ip, entry);
+    }
+    entry.count += 1;
+    if (entry.count > MAX_REQUESTS_PER_IP) {
+      return res.status(429).json({ message: "too many requests" });
+    }
+    return next();
+  };
+}
+
+async function sendCode(email, codigo) {
+  const response = await fetch(process.env.RESEND_API_URL || "https://api.resend.com/emails", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({
+      from: process.env.EMAIL_FROM,
+      to: [email],
+      subject: "Seu código de acesso ao Matemagos",
+      text:
+        `Seu código de acesso ao Matemagos é ${codigo}.\n\n` +
+        `Ele vale por ${CODE_MINUTES} minutos. Se você não pediu este código, ignore este email.`,
+      html:
+        `<div style="font-family:Arial,sans-serif;color:#222">` +
+        `<p>Seu código de acesso ao Matemagos é:</p>` +
+        `<p style="font-size:32px;font-weight:bold;letter-spacing:6px">${codigo}</p>` +
+        `<p>Ele vale por ${CODE_MINUTES} minutos. Se você não pediu este código, ignore este email.</p></div>`
+    }),
+    signal: AbortSignal.timeout(10000)
+  });
+  if (!response.ok) {
+    throw new Error(`email provider answered ${response.status}: ${(await response.text()).slice(0, 300)}`);
+  }
+}
+
+function registerProfessores(app, query) {
+  const findServidor = async (email) =>
+    (
+      await query(
+        "SELECT id, nome, avatar, ticket FROM servidores WHERE LOWER(TRIM(email)) = ? ORDER BY id LIMIT 1",
+        [email]
+      )
+    ).rows[0] || null;
+
+  // Details go to the log only.
+  const fail = (res, route, error) => {
+    console.error(`${route}:`, error.message);
+    return res.status(500).json({ message: "internal error" });
+  };
+
+  app.post("/professores/codigo", ipLimiter(), async (req, res) => {
+    try {
+      const email = normalizeEmail(req.body?.email);
+      if (!email) return res.status(400).json({ message: "valid email is required" });
+      if (!process.env.RESEND_API_KEY || !process.env.EMAIL_FROM) {
+        return res.status(503).json({ message: "email is not configured" });
+      }
+
+      const servidor = await findServidor(email);
+      if (!servidor) return res.status(404).json({ message: "email not registered" });
+
+      const codigo = String(crypto.randomInt(1000000)).padStart(6, "0");
+      const hash = hashCode(servidor.id, codigo);
+
+      // One statement, so simultaneous requests cannot both pass the limits. No row: limit reached.
+      const saved = await query(
+        `INSERT INTO codigos_acesso_servidores AS c (servidor_id, codigo_hash, expira_em)
+         VALUES (?, ?, now() + make_interval(mins => ${CODE_MINUTES}))
+         ON CONFLICT (servidor_id) DO UPDATE SET
+           codigo_hash = EXCLUDED.codigo_hash,
+           expira_em = EXCLUDED.expira_em,
+           tentativas = 0,
+           enviado_em = now(),
+           janela_inicio = CASE WHEN c.janela_inicio <= now() - interval '1 hour' THEN now() ELSE c.janela_inicio END,
+           envios = CASE WHEN c.janela_inicio <= now() - interval '1 hour' THEN 1 ELSE c.envios + 1 END
+         WHERE c.enviado_em <= now() - make_interval(secs => ${RESEND_SECONDS})
+           AND (c.envios < ${MAX_CODES_PER_HOUR} OR c.janela_inicio <= now() - interval '1 hour')
+         RETURNING servidor_id`,
+        [servidor.id, hash]
+      );
+      if (saved.rowCount === 0) return res.status(429).json({ message: "wait before asking for another code" });
+
+      try {
+        await sendCode(email, codigo);
+      } catch (error) {
+        console.error("POST /professores/codigo: could not send the email:", error.message);
+        // Nothing arrived: let the teacher try again without waiting.
+        await query(
+          `UPDATE codigos_acesso_servidores
+              SET expira_em = now(), enviado_em = now() - interval '1 hour', envios = envios - 1
+            WHERE servidor_id = ? AND codigo_hash = ?`,
+          [servidor.id, hash]
+        );
+        return res.status(502).json({ message: "could not send the email" });
+      }
+
+      return res.status(204).end();
+    } catch (error) {
+      return fail(res, "POST /professores/codigo", error);
+    }
+  });
+
+  app.post("/professores/login", ipLimiter(), async (req, res) => {
+    try {
+      const email = normalizeEmail(req.body?.email);
+      const codigo = String(req.body?.codigo ?? "").trim();
+      if (!email || !/^\d{6}$/.test(codigo)) {
+        return res.status(400).json({ message: "email and a 6-digit codigo are required" });
+      }
+
+      const wrong = () => res.status(401).json({ message: "invalid code" });
+      const servidor = await findServidor(email);
+      if (!servidor) return wrong();
+
+      // Counts the attempt before comparing, so parallel guesses cannot exceed the limit.
+      const attempt = await query(
+        `UPDATE codigos_acesso_servidores SET tentativas = tentativas + 1
+          WHERE servidor_id = ? AND tentativas < ${MAX_ATTEMPTS}
+          RETURNING codigo_hash, expira_em <= now() AS expirado`,
+        [servidor.id]
+      );
+      if (attempt.rowCount === 0) {
+        const existing = await query("SELECT 1 FROM codigos_acesso_servidores WHERE servidor_id = ?", [servidor.id]);
+        return existing.rowCount > 0 ? res.status(429).json({ message: "too many attempts" }) : wrong();
+      }
+
+      if (attempt.rows[0].expirado) return res.status(410).json({ message: "expired code" });
+
+      const hash = hashCode(servidor.id, codigo);
+      if (attempt.rows[0].codigo_hash !== hash) return wrong();
+
+      // Single use: only the request that deletes the code logs in.
+      const used = await query(
+        "DELETE FROM codigos_acesso_servidores WHERE servidor_id = ? AND codigo_hash = ? RETURNING servidor_id",
+        [servidor.id, hash]
+      );
+      if (used.rowCount === 0) return wrong();
+
+      return res.json({
+        id: Number(servidor.id),
+        nome: servidor.nome,
+        avatar: servidor.avatar,
+        ticket: servidor.ticket
+      });
+    } catch (error) {
+      return fail(res, "POST /professores/login", error);
+    }
+  });
+}
+
+module.exports = { registerProfessores };
