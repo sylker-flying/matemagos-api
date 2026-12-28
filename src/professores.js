@@ -67,14 +67,16 @@ async function sendCode(email, codigo) {
   }
 }
 
+// Same rule as students: only a ticket past its validade blocks the access.
+const SERVIDOR_SQL = `
+  SELECT s.id, s.nome, s.avatar, s.ticket,
+         EXISTS (SELECT 1 FROM tickets t WHERE t.nome = TRIM(s.ticket) AND t.validade::date < CURRENT_DATE) AS expirado
+    FROM servidores s`;
+
 function registerProfessores(app, query) {
   const findServidor = async (email) =>
-    (
-      await query(
-        "SELECT id, nome, avatar, ticket FROM servidores WHERE LOWER(TRIM(email)) = ? ORDER BY id LIMIT 1",
-        [email]
-      )
-    ).rows[0] || null;
+    (await query(`${SERVIDOR_SQL} WHERE LOWER(TRIM(s.email)) = ? ORDER BY s.id LIMIT 1`, [email])).rows[0] || null;
+  const ticketExpired = (res) => res.status(403).json({ message: "expired ticket" });
 
   // Details go to the log only.
   const fail = (res, route, error) => {
@@ -92,6 +94,7 @@ function registerProfessores(app, query) {
 
       const servidor = await findServidor(email);
       if (!servidor) return res.status(404).json({ message: "email not registered" });
+      if (servidor.expirado) return ticketExpired(res);
 
       const codigo = String(crypto.randomInt(1000000)).padStart(6, "0");
       const hash = hashCode(servidor.id, codigo);
@@ -169,6 +172,7 @@ function registerProfessores(app, query) {
         [servidor.id, hash]
       );
       if (used.rowCount === 0) return wrong();
+      if (servidor.expirado) return ticketExpired(res);
 
       return res.json({
         id: Number(servidor.id),
@@ -178,6 +182,18 @@ function registerProfessores(app, query) {
       });
     } catch (error) {
       return fail(res, "POST /professores/login", error);
+    }
+  });
+
+  // Asked by the game when it opens with a teacher already logged in.
+  app.get("/professores/:id/acesso", async (req, res) => {
+    try {
+      if (!/^\d{1,18}$/.test(req.params.id)) return res.status(400).json({ message: "invalid id" });
+      const servidor = (await query(`${SERVIDOR_SQL} WHERE s.id = ?`, [req.params.id])).rows[0];
+      if (!servidor) return res.status(404).json({ message: "servidor not found" });
+      return res.json({ acesso: servidor.expirado ? "expirado" : "valido" });
+    } catch (error) {
+      return fail(res, "GET /professores/:id/acesso", error);
     }
   });
 }

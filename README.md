@@ -154,7 +154,7 @@ curl http://localhost:8080/health
 - `GET /leaderboard/top`, `GET /leaderboard/rank/:matricula`
 - `GET /direcionamentos/:matricula`
 - `GET /torneios/:id/ranking?matricula=`
-- `POST /professores/codigo`, `POST /professores/login`
+- `POST /professores/codigo`, `POST /professores/login`, `GET /professores/:id/acesso`
 
 ### Create aluno
 
@@ -274,10 +274,11 @@ curl -i -H 'If-None-Match: "<versao>"' http://localhost:8080/questoes/pacote
 
 Teachers log in with the email in `flying.servidores` and a 6-digit code sent to it. Requires `sql/12_codigos_acesso_servidores.sql` and the variables `RESEND_API_KEY` and `EMAIL_FROM` (an address on a domain verified in Resend).
 
-- `POST /professores/codigo` `{ "email" }`: `204` sent, `400` invalid email, `404` not registered, `429` wait (55 s between codes, 5 per hour), `502` the email could not be sent, `503` email not configured.
-- `POST /professores/login` `{ "email", "codigo" }`: `200` `{ id, nome, avatar, ticket }`, `401` wrong code, `410` expired (10 minutes), `429` more than 5 attempts.
+- `POST /professores/codigo` `{ "email" }`: `204` sent, `400` invalid email, `403` expired ticket, `404` not registered, `429` wait (55 s between codes, 5 per hour), `502` the email could not be sent, `503` email not configured.
+- `POST /professores/login` `{ "email", "codigo" }`: `200` `{ id, nome, avatar, ticket }`, `401` wrong code, `403` expired ticket, `410` expired code (10 minutes), `429` more than 5 attempts.
+- `GET /professores/:id/acesso`: `200` `{ "acesso": "valido" | "expirado" }`, `404` unknown id. The game asks it when it opens with a teacher logged in.
 
-A code works once, a new one replaces the previous, and only its hash is stored. Both routes also allow 60 requests per IP every 15 minutes, counted in memory.
+The ticket follows the student rule: it blocks only after `tickets.validade`; a teacher without a ticket gets in. A code works once, a new one replaces the previous, and only its hash is stored. Both routes also allow 60 requests per IP every 15 minutes, counted in memory.
 
 ### Tests
 

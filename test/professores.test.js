@@ -32,6 +32,20 @@ const lastCode = () => sent.at(-1).text.match(/\d{6}/)[0];
 const wrongCode = () => (lastCode() === "000000" ? "111111" : "000000");
 const age = (sql) => pool.query(`UPDATE flying.codigos_acesso_servidores SET ${sql} WHERE servidor_id = $1`, [ID]);
 
+const TICKET = "teste-api-prof";
+// days: validade counted from today; null leaves the teacher without a ticket.
+const setTicket = async (days) => {
+  await pool.query("UPDATE flying.servidores SET ticket = NULL WHERE id = $1", [ID]);
+  await pool.query("DELETE FROM flying.tickets WHERE nome = $1", [TICKET]);
+  if (days === null) return;
+  await pool.query("INSERT INTO flying.tickets (nome, validade) VALUES ($1, CURRENT_DATE + $2::int)", [TICKET, days]);
+  await pool.query("UPDATE flying.servidores SET ticket = $2 WHERE id = $1", [ID, TICKET]);
+};
+const access = async (id = ID) => {
+  const r = await fetch(`${base}/professores/${id}/acesso`);
+  return [r.status, (await r.json()).acesso];
+};
+
 before(async () => {
   provider = http.createServer((req, res) => {
     let data = "";
@@ -56,9 +70,11 @@ beforeEach(async () => {
   sent = [];
   providerStatus = 200;
   await pool.query("DELETE FROM flying.codigos_acesso_servidores WHERE servidor_id = $1", [ID]);
+  await setTicket(null);
 });
 
 after(async () => {
+  await setTicket(null);
   await pool.query("DELETE FROM flying.servidores WHERE id = $1", [ID]);
   server?.close();
   provider?.close();
@@ -122,4 +138,26 @@ test("se o email falha, o professor pode tentar de novo na hora", async () => {
   providerStatus = 200;
   assert.equal((await ask()).status, 204);
   assert.equal((await login(lastCode())).status, 200);
+});
+
+test("ticket vencido bloqueia o envio, o login e a sessão salva", async () => {
+  await ask();
+  await setTicket(-1);
+  assert.equal((await login(lastCode())).status, 403);
+  assert.equal((await ask()).status, 403);
+  assert.equal(sent.length, 1);
+  assert.deepEqual(await access(), [200, "expirado"]);
+});
+
+test("no dia da validade, ou sem ticket, o acesso vale", async () => {
+  assert.deepEqual(await access(), [200, "valido"]);
+  await setTicket(0);
+  assert.deepEqual(await access(), [200, "valido"]);
+  assert.equal((await ask()).status, 204);
+  assert.equal((await login(lastCode())).status, 200);
+});
+
+test("acesso de id desconhecido ou inválido", async () => {
+  assert.equal((await access(990000002))[0], 404);
+  assert.equal((await access("abc"))[0], 400);
 });
