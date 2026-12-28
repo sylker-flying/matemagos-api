@@ -155,6 +155,7 @@ curl http://localhost:8080/health
 - `GET /direcionamentos/:matricula`
 - `GET /torneios/:id/ranking?matricula=`
 - `POST /professores/codigo`, `POST /professores/login`, `GET /professores/:id/acesso`
+- `POST /contas/login`, `GET /contas/:id/acesso`
 
 ### Create aluno
 
@@ -279,6 +280,15 @@ Teachers log in with the email in `flying.servidores` and a 6-digit code sent to
 - `GET /professores/:id/acesso`: `200` `{ "acesso": "valido" | "expirado" }`, `404` unknown id. The game asks it when it opens with a teacher logged in.
 
 The ticket follows the student rule: it blocks only after `tickets.validade`; a teacher without a ticket gets in. A code works once, a new one replaces the previous, and only its hash is stored. Both routes also allow 60 requests per IP every 15 minutes, counted in memory.
+
+### Google / Apple login (`/contas`)
+
+For people who play on their own. Requires `sql/13_contas.sql` and the variables `GOOGLE_CLIENT_ID` (the **web** client id) and `APPLE_CLIENT_ID` (the iOS bundle id).
+
+- `POST /contas/login` `{ "provedor": "google" | "apple", "token", "nonce", "nome" }`: `token` is the provider's ID token, requested with the SHA-256 (hex) of `nonce`; `nome` is only used for Apple. Answers `200` `{ tipo, id, nome, avatar, ticket, assinante }`, `401` invalid token, `503` not configured or provider unavailable.
+- `GET /contas/:id/acesso`: `200` `{ "assinante" }`, `404` unknown id.
+
+`tipo` is `professor` when the email belongs to a teacher in `flying.servidores` with a valid ticket and the provider is the authority for that email; otherwise `conta`, stored in `flying.contas`. An account is a subscriber while its `ticket` is valid in `flying.tickets`.
 
 ### Tests
 

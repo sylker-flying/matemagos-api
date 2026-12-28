@@ -198,4 +198,4 @@ function registerProfessores(app, query) {
   });
 }
 
-module.exports = { registerProfessores };
+module.exports = { registerProfessores, ipLimiter, SERVIDOR_SQL };

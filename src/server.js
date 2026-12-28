@@ -6,6 +6,7 @@ const crypto = require("crypto");
 const zlib = require("zlib");
 const { Pool } = require("pg");
 const { registerProfessores } = require("./professores");
+const { registerContas } = require("./contas");
 
 dotenv.config();
 
@@ -1229,6 +1230,7 @@ app.get("/questoes/random", async (req, res) => {
 });
 
 registerProfessores(app, query);
+registerContas(app, query);
 
 if (require.main === module) {
   app.listen(port, () => {

@@ -1,0 +1,129 @@
+// Google / Apple login. Run against a disposable copy of the Flying schema with sql/12 and sql/13 applied:
+//   TEST_DATABASE_URL=postgresql://... node --test test/contas.test.js
+const { test, before, after } = require("node:test");
+const assert = require("node:assert/strict");
+const crypto = require("crypto");
+const http = require("http");
+const { generateKeyPair, exportJWK, SignJWT } = require("jose");
+
+const url = process.env.TEST_DATABASE_URL;
+if (!url) {
+  throw new Error("Set TEST_DATABASE_URL to a disposable copy of the Flying database.");
+}
+process.env.DATABASE_URL = url;
+process.env.DB_SCHEMA = "flying";
+process.env.GOOGLE_CLIENT_ID = "google-teste";
+process.env.APPLE_CLIENT_ID = "com.teste.app";
+const { app, pool } = require("../src/server");
+
+const ID = 990000010;
+const NONCE = "nonce-de-teste-1234567890";
+let server, keyServer, base, privateKey, otherKey;
+
+const cleanup = async () => {
+  await pool.query("DELETE FROM flying.contas WHERE sub LIKE 'teste-%'");
+  await pool.query("DELETE FROM flying.servidores WHERE id = $1", [ID]);
+  await pool.query("DELETE FROM flying.tickets WHERE nome = 'teste-contas'");
+};
+const sign = (claims, { iss = "https://accounts.google.com", aud = "google-teste", exp = "5m", key = privateKey } = {}) =>
+  new SignJWT({ nonce: crypto.createHash("sha256").update(NONCE).digest("hex"), ...claims })
+    .setProtectedHeader({ alg: "RS256", kid: "k1" }).setIssuer(iss).setAudience(aud).setIssuedAt().setExpirationTime(exp).sign(key);
+const login = async (token, extra) => {
+  const r = await fetch(`${base}/contas/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ provedor: "google", token, nonce: NONCE, ...extra })
+  });
+  return { status: r.status, body: await r.json() };
+};
+const apple = async (claims, extra) =>
+  login(await sign(claims, { iss: "https://appleid.apple.com", aud: "com.teste.app" }), { provedor: "apple", ...extra });
+const teacher = { email: "prof.teste@gmail.com", email_verified: true };
+
+before(async () => {
+  const pair = await generateKeyPair("RS256");
+  privateKey = pair.privateKey;
+  otherKey = (await generateKeyPair("RS256")).privateKey;
+  const jwk = { ...(await exportJWK(pair.publicKey)), kid: "k1", alg: "RS256", use: "sig" };
+  keyServer = http.createServer((_req, res) => res.setHeader("Content-Type", "application/json").end(JSON.stringify({ keys: [jwk] })));
+  await new Promise((done) => keyServer.listen(0, done));
+  process.env.GOOGLE_JWKS_URL = process.env.APPLE_JWKS_URL = `http://127.0.0.1:${keyServer.address().port}/`;
+  await cleanup();
+  await pool.query("INSERT INTO flying.tickets (nome, validade) VALUES ('teste-contas', CURRENT_DATE)");
+  await pool.query(
+    "INSERT INTO flying.servidores (id, matricula, nome, email, ticket) VALUES ($1, 'teste-contas', 'Ana Teste', 'Prof.Teste@gmail.com', 'teste-contas')", [ID]);
+  await new Promise((done) => (server = app.listen(0, done)));
+  base = `http://127.0.0.1:${server.address().port}`;
+});
+
+after(async () => {
+  await cleanup();
+  server?.close();
+  keyServer?.close();
+  await pool.end();
+});
+
+test("cria a conta uma vez e a reconhece depois", async () => {
+  const first = await login(await sign({ sub: "teste-1", email: "ze@gmail.com", email_verified: true, name: "Zé Silva" }));
+  assert.equal(first.status, 200);
+  assert.equal(first.body.tipo, "conta");
+  assert.equal(first.body.nome, "Zé Silva");
+  assert.equal(first.body.assinante, false);
+  const again = await login(await sign({ sub: "teste-1" }));
+  assert.equal(again.body.id, first.body.id);
+  assert.equal(again.body.nome, "Zé Silva");
+});
+
+test("a conta com ticket válido é assinante; vencido, não", async () => {
+  const { body } = await login(await sign({ sub: "teste-2" }));
+  const access = async () => (await fetch(`${base}/contas/${body.id}/acesso`)).json();
+  assert.deepEqual(await access(), { assinante: false });
+  await pool.query("UPDATE flying.contas SET ticket = 'teste-contas' WHERE id = $1", [body.id]);
+  assert.deepEqual(await access(), { assinante: true });
+  await pool.query("UPDATE flying.tickets SET validade = CURRENT_DATE - 1 WHERE nome = 'teste-contas'");
+  assert.deepEqual(await access(), { assinante: false });
+  await pool.query("UPDATE flying.tickets SET validade = CURRENT_DATE WHERE nome = 'teste-contas'");
+  assert.equal((await fetch(`${base}/contas/999999999/acesso`)).status, 404);
+  assert.equal((await fetch(`${base}/contas/abc/acesso`)).status, 400);
+});
+
+test("email de servidor entra como professor, sem criar conta", async () => {
+  const { body } = await login(await sign({ sub: "teste-3", ...teacher }));
+  assert.equal(body.tipo, "professor");
+  assert.equal(body.id, ID);
+  assert.equal((await apple({ sub: "teste-3", ...teacher, email_verified: "true" })).body.tipo, "professor");
+  assert.equal((await pool.query("SELECT 1 FROM flying.contas WHERE sub = 'teste-3'")).rowCount, 0);
+});
+
+test("professor com ticket vencido recebe conta própria", async () => {
+  await pool.query("UPDATE flying.tickets SET validade = CURRENT_DATE - 1 WHERE nome = 'teste-contas'");
+  assert.equal((await login(await sign({ sub: "teste-4", ...teacher }))).body.tipo, "conta");
+  await pool.query("UPDATE flying.tickets SET validade = CURRENT_DATE WHERE nome = 'teste-contas'");
+});
+
+test("email sem garantia do provedor não vira professor", async () => {
+  await pool.query("UPDATE flying.servidores SET email = 'prof@escola.com' WHERE id = $1", [ID]);
+  const claims = { sub: "teste-5", email: "prof@escola.com", email_verified: true };
+  assert.equal((await login(await sign(claims))).body.tipo, "conta");
+  assert.equal((await login(await sign({ ...claims, hd: "escola.com" }))).body.tipo, "professor");
+  assert.equal((await login(await sign({ ...claims, hd: "escola.com", email_verified: false }))).body.tipo, "conta");
+  assert.equal((await apple({ ...claims, is_private_email: "true" })).body.tipo, "conta");
+  await pool.query("UPDATE flying.servidores SET email = 'Prof.Teste@gmail.com' WHERE id = $1", [ID]);
+});
+
+test("na Apple o nome vem do jogo e não se perde", async () => {
+  assert.equal((await apple({ sub: "teste-6" }, { nome: "Bia Souza" })).body.nome, "Bia Souza");
+  assert.equal((await apple({ sub: "teste-6" })).body.nome, "Bia Souza");
+});
+
+test("tokens inválidos são recusados", async () => {
+  const claims = { sub: "teste-7" };
+  assert.equal((await login(await sign(claims, { key: otherKey }))).status, 401);
+  assert.equal((await login(await sign(claims, { aud: "outro-app" }))).status, 401);
+  assert.equal((await login(await sign(claims, { iss: "https://appleid.apple.com" }))).status, 401);
+  assert.equal((await login(await sign(claims, { exp: "-5m" }))).status, 401);
+  assert.equal((await login(await sign(claims), { nonce: "outro-nonce-1234567890" })).status, 401);
+  assert.equal((await login("abc")).status, 401);
+  assert.equal((await login(await sign(claims), { provedor: "toString" })).status, 400);
+  assert.equal((await pool.query("SELECT 1 FROM flying.contas WHERE sub = 'teste-7'")).rowCount, 0);
+});
