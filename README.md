@@ -155,7 +155,7 @@ curl http://localhost:8080/health
 - `GET /direcionamentos/:matricula`
 - `GET /torneios/:id/ranking?matricula=`
 - `POST /professores/codigo`, `POST /professores/login`, `GET /professores/:id/acesso`
-- `POST /contas/login`, `GET /contas/:id/acesso`
+- `POST /contas/login`, `GET /contas/:id/acesso`, `POST /contas/:id/excluir`
 
 ### Create aluno
 
@@ -287,6 +287,7 @@ For people who play on their own. Requires `sql/13_contas.sql` and the variables
 
 - `POST /contas/login` `{ "provedor": "google" | "apple", "token", "nonce", "nome" }`: `token` is the provider's ID token, requested with the SHA-256 (hex) of `nonce`; `nome` is only used for Apple. Answers `200` `{ tipo, id, nome, avatar, ticket, assinante }`, `401` invalid token, `503` not configured or provider unavailable.
 - `GET /contas/:id/acesso`: `200` `{ "assinante" }`, `404` unknown id.
+- `POST /contas/:id/excluir` `{ "provedor", "token", "nonce" }`: deletes the account for good, after a new login at the provider. Answers `204`, `401` invalid token, `403` the token is of someone else, `404` unknown id.
 
 `tipo` is `professor` when the email belongs to a teacher in `flying.servidores` with a valid ticket and the provider is the authority for that email; otherwise `conta`, stored in `flying.contas`. An account is a subscriber while its `ticket` is valid in `flying.tickets`.
 

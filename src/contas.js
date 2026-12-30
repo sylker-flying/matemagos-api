@@ -1,5 +1,5 @@
 // Google / Apple login: POST /contas/login. A school teacher (servidores) enters as a teacher; anyone else gets
-// an account in flying.contas. Requires sql/13_contas.sql, GOOGLE_CLIENT_ID (web client) and APPLE_CLIENT_ID (bundle id).
+// an account in flying.contas. POST /contas/:id/excluir deletes it. Requires sql/13_contas.sql, GOOGLE_CLIENT_ID (web client) and APPLE_CLIENT_ID (bundle id).
 const crypto = require("crypto");
 const { createRemoteJWKSet, jwtVerify, errors } = require("jose");
 const { ipLimiter, SERVIDOR_SQL } = require("./professores");
@@ -42,36 +42,48 @@ function registerContas(app, query) {
     return keySets.get(provedor);
   };
 
+  // Claims of the provider's token sent in the body, or null when the request was already answered with an error.
+  async function verifiedClaims(req, res) {
+    const refuse = (status, message) => {
+      res.status(status).json({ message });
+      return null;
+    };
+    const { provedor, token, nonce } = req.body || {};
+    const provider = Object.hasOwn(PROVIDERS, provedor ?? "") ? PROVIDERS[provedor] : null;
+    if (!provider || typeof token !== "string" || typeof nonce !== "string" || nonce.length < 16) {
+      return refuse(400, "provedor, token and nonce are required");
+    }
+    if (!provider.audience()) return refuse(503, "login is not configured");
+
+    let claims;
+    try {
+      ({ payload: claims } = await jwtVerify(token, keysOf(provedor), {
+        issuer: provider.issuer,
+        audience: provider.audience(),
+        algorithms: ["RS256"],
+        maxTokenAge: "15m",
+        clockTolerance: 60
+      }));
+    } catch (error) {
+      // Could not get the provider's keys: not the player's fault.
+      if (!(error instanceof errors.JOSEError) || ["ERR_JWKS_TIMEOUT", "ERR_JOSE_GENERIC"].includes(error.code)) {
+        console.error(`POST ${req.path}: could not read the provider keys:`, error.message);
+        return refuse(503, "provider unavailable");
+      }
+      return refuse(401, "invalid token");
+    }
+
+    // The game sends the provider the SHA-256 of the nonce, so a token alone cannot be replayed here.
+    const sentNonce = crypto.createHash("sha256").update(nonce).digest("hex");
+    if (!claims.sub || claims.nonce !== sentNonce) return refuse(401, "invalid token");
+    return claims;
+  }
+
   app.post("/contas/login", ipLimiter(), async (req, res) => {
     try {
-      const { provedor, token, nonce, nome } = req.body || {};
-      const provider = Object.hasOwn(PROVIDERS, provedor ?? "") ? PROVIDERS[provedor] : null;
-      if (!provider || typeof token !== "string" || typeof nonce !== "string" || nonce.length < 16) {
-        return res.status(400).json({ message: "provedor, token and nonce are required" });
-      }
-      if (!provider.audience()) return res.status(503).json({ message: "login is not configured" });
-
-      let claims;
-      try {
-        ({ payload: claims } = await jwtVerify(token, keysOf(provedor), {
-          issuer: provider.issuer,
-          audience: provider.audience(),
-          algorithms: ["RS256"],
-          maxTokenAge: "15m",
-          clockTolerance: 60
-        }));
-      } catch (error) {
-        // Could not get the provider's keys: not the player's fault.
-        if (!(error instanceof errors.JOSEError) || ["ERR_JWKS_TIMEOUT", "ERR_JOSE_GENERIC"].includes(error.code)) {
-          console.error("POST /contas/login: could not read the provider keys:", error.message);
-          return res.status(503).json({ message: "provider unavailable" });
-        }
-        return res.status(401).json({ message: "invalid token" });
-      }
-
-      // The game sends the provider the SHA-256 of the nonce, so a token alone cannot be replayed here.
-      const sentNonce = crypto.createHash("sha256").update(nonce).digest("hex");
-      if (!claims.sub || claims.nonce !== sentNonce) return res.status(401).json({ message: "invalid token" });
+      const claims = await verifiedClaims(req, res);
+      if (!claims) return undefined;
+      const { provedor, nome } = req.body;
 
       // With an expired school ticket the teacher still gets an own account, to play free or subscribe.
       const email = trustedEmail(provedor, claims);
@@ -120,6 +132,31 @@ function registerContas(app, query) {
       return res.json({ assinante: conta.assinante });
     } catch (error) {
       console.error("GET /contas/:id/acesso:", error.message);
+      return res.status(500).json({ message: "internal error" });
+    }
+  });
+
+  // The id is not a secret: only a new login at the provider proves whose account it is.
+  app.post("/contas/:id/excluir", ipLimiter(), async (req, res) => {
+    try {
+      const { id } = req.params;
+      if (!/^\d{1,18}$/.test(id)) return res.status(400).json({ message: "invalid id" });
+      const claims = await verifiedClaims(req, res);
+      if (!claims) return undefined;
+
+      const deleted = await query("DELETE FROM contas WHERE id = ? AND provedor = ? AND sub = ? RETURNING id", [
+        id,
+        req.body.provedor,
+        claims.sub
+      ]);
+      if (deleted.rowCount > 0) return res.status(204).end();
+
+      const other = await query("SELECT 1 FROM contas WHERE id = ?", [id]);
+      return other.rowCount > 0
+        ? res.status(403).json({ message: "not the owner of this account" })
+        : res.status(404).json({ message: "account not found" });
+    } catch (error) {
+      console.error("POST /contas/:id/excluir:", error.message);
       return res.status(500).json({ message: "internal error" });
     }
   });

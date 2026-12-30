@@ -127,3 +127,24 @@ test("tokens inválidos são recusados", async () => {
   assert.equal((await login(await sign(claims), { provedor: "toString" })).status, 400);
   assert.equal((await pool.query("SELECT 1 FROM flying.contas WHERE sub = 'teste-7'")).rowCount, 0);
 });
+
+test("só o dono exclui a conta", async () => {
+  const { body } = await login(await sign({ sub: "teste-8" }));
+  const remove = async (claims, id = body.id, options) => {
+    const r = await fetch(`${base}/contas/${id}/excluir`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ provedor: "google", token: await sign(claims, options), nonce: NONCE })
+    });
+    return r.status;
+  };
+  const exists = async () => (await fetch(`${base}/contas/${body.id}/acesso`)).status === 200;
+  assert.equal(await remove({ sub: "teste-9" }), 403);
+  assert.equal(await remove({ sub: "teste-8" }, body.id, { key: otherKey }), 401);
+  assert.equal(await remove({ sub: "teste-8" }, "abc"), 400);
+  assert.equal((await fetch(`${base}/contas/${body.id}/excluir`, { method: "POST" })).status, 400);
+  assert.equal(await exists(), true);
+  assert.equal(await remove({ sub: "teste-8" }), 204);
+  assert.equal(await exists(), false);
+  assert.equal(await remove({ sub: "teste-8" }), 404);
+});
