@@ -185,6 +185,8 @@ curl -X POST http://localhost:8080/alunos \
 curl http://localhost:8080/alunos/20260001
 ```
 
+Answers only what the game reads: `matricula`, `nome` (first name + last-name initial), `nickname`, `avatar`, `escola`, `ano`, `pontos`, `progresso`, `device`, `ticket`, `acesso` and `validade`. The full name, birth date, sex and class never leave the server, also in the answers of the `PUT` routes. On the leaderboards `matricula` is a temporary code, not the real one.
+
 ### Update stats
 
 ```bash

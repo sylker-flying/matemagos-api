@@ -171,18 +171,21 @@ async function findAlunoByMatricula(matricula, selectClause = "*") {
 
 // validade comes from the tickets table (matched by alunos.ticket = tickets.nome).
 // acesso: "valido" | "expirado" | "inexistente" (no ticket, or ticket not in tickets).
+// Only what the game reads. Anyone who knows a matricula can ask for it, so it must never carry the full name,
+// birth date, sex or class. The order of the fields matters to the parser of the installed games.
 async function findAlunoComTicket(matricula) {
   const result = await query(
-    `SELECT a.*,
+    `SELECT a1.matricula, ${SHORT_NOME_SQL} AS nome, a1.nickname, a1.avatar, a1.escola, a1.ano, a1.pontos,
+            a1.progresso, a1.device, a1.ticket,
             t.validade AS ticket_validade,
             CASE
               WHEN t.nome IS NULL THEN 'inexistente'
               WHEN t.validade IS NOT NULL AND t.validade::date < CURRENT_DATE THEN 'expirado'
               ELSE 'valido'
             END AS acesso
-       FROM alunos a
-       LEFT JOIN tickets t ON t.nome = TRIM(a.ticket)
-      WHERE a.matricula = ?
+       FROM alunos a1
+       LEFT JOIN tickets t ON t.nome = TRIM(a1.ticket)
+      WHERE a1.matricula = ?
       LIMIT 1`,
     [matricula]
   );
@@ -201,24 +204,18 @@ app.use(cors({ origin: process.env.CORS_ORIGIN || "*" }));
 app.use(express.json({ limit: "1mb" }));
 
 const ALUNOS_SELECTABLE_FIELDS = new Set([
-  "id",
   "matricula",
   "nome",
   "nickname",
   "avatar",
-  "sexo",
-  "nascimento",
   "escola",
   "ano",
-  "turma",
   "pontos",
   "progresso",
   "device",
   "ticket",
   "validade",
-  "acesso",
-  "criado_em",
-  "atualizado_em"
+  "acesso"
 ]);
 
 function parseNonNegativeInt(value, fieldName) {
@@ -529,6 +526,12 @@ const SHORT_NOME_SQL = `CASE
                 ELSE ${NOME_NORMALIZED_SQL}
               END`;
 
+// A matricula is what a student logs in with, so the leaderboards send this code in its place. The game only
+// compares it between the two routes, to find the player's own row. A restart changes the codes.
+const LEADERBOARD_KEY = crypto.randomBytes(32);
+const leaderboardId = (matricula) =>
+  crypto.createHmac("sha256", LEADERBOARD_KEY).update(String(matricula)).digest("hex").slice(0, 16);
+
 // GET /leaderboard/top?limit=N  — top N players by pontos desc
 app.get("/leaderboard/top", async (req, res) => {
   try {
@@ -563,6 +566,7 @@ app.get("/leaderboard/top", async (req, res) => {
     return res.json(
       result.rows.map((row) => ({
         ...row,
+        matricula: leaderboardId(row.matricula),
         rank: row.rank_pos
       }))
     );
@@ -608,6 +612,7 @@ app.get("/leaderboard/rank/:matricula", async (req, res) => {
     }
     return res.json({
       ...result.rows[0],
+      matricula: leaderboardId(result.rows[0].matricula),
       rank: result.rows[0].rank_pos
     });
   } catch (error) {
