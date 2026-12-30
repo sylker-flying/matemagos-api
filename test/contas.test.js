@@ -120,6 +120,13 @@ test("professor com ticket vencido recebe conta própria", async () => {
   await pool.query("UPDATE flying.tickets SET validade = CURRENT_DATE WHERE nome = 'teste-contas'");
 });
 
+test("fora do Brasil, o professor recebe conta comum", async () => {
+  const claims = { sub: "teste-exterior", ...teacher };
+  assert.equal((await login(await sign(claims), { escola: false, aceite: false })).body.tipo, "nova");
+  assert.equal((await login(await sign(claims), { escola: false, aceite: true })).body.tipo, "conta");
+  assert.equal((await login(await sign(claims), { escola: true })).body.tipo, "professor");
+});
+
 test("email sem garantia do provedor não vira professor", async () => {
   await pool.query("UPDATE flying.servidores SET email = 'prof@escola.com' WHERE id = $1", [ID]);
   const claims = { sub: "teste-5", email: "prof@escola.com", email_verified: true };

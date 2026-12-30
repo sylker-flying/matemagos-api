@@ -112,10 +112,11 @@ function registerContas(app, query) {
     try {
       const claims = await verifiedClaims(req, res);
       if (!claims) return undefined;
-      const { provedor, nome, aceite } = req.body;
+      const { provedor, nome, aceite, escola } = req.body;
 
       // With an expired school ticket the teacher still gets an own account, to play free or subscribe.
-      const email = trustedEmail(provedor, claims);
+      // Outside Brazil the game sends "escola" false: teachers enter only in Brazil, elsewhere everyone has a common account.
+      const email = escola === false ? null : trustedEmail(provedor, claims);
       const servidor =
         email && (await query(`${SERVIDOR_SQL} WHERE LOWER(TRIM(s.email)) = ? ORDER BY s.id LIMIT 1`, [email])).rows[0];
       if (servidor && !servidor.expirado) {
