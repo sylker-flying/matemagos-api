@@ -116,6 +116,31 @@ test("na Apple o nome vem do jogo e não se perde", async () => {
   assert.equal((await apple({ sub: "teste-6" })).body.nome, "Bia Souza");
 });
 
+test("sem o aceite da política nada é guardado", async () => {
+  const count = async (sub) => (await pool.query("SELECT 1 FROM flying.contas WHERE sub = $1", [sub])).rowCount;
+  const token = await sign({ sub: "teste-10", email: "nova@gmail.com", email_verified: true, name: "Lia Reis" });
+
+  const before = await login(token, { aceite: false });
+  assert.equal(before.status, 200);
+  assert.equal(before.body.tipo, "nova");
+  assert.equal(before.body.id, 0);
+  assert.equal(await count("teste-10"), 0);
+
+  // The game sends the same token again after the player accepts.
+  const accepted = await login(token, { aceite: true });
+  assert.equal(accepted.body.tipo, "conta");
+  assert.equal(accepted.body.nome, "Lia Reis");
+  assert.equal(await count("teste-10"), 1);
+
+  // On another device: the account exists, so it logs in.
+  const again = await login(await sign({ sub: "teste-10" }), { aceite: false });
+  assert.deepEqual([again.body.tipo, again.body.id], ["conta", accepted.body.id]);
+
+  assert.equal((await login(await sign({ sub: "teste-11", ...teacher }), { aceite: false })).body.tipo, "professor");
+  assert.equal((await login(await sign({ sub: "teste-11" }, { key: otherKey }), { aceite: false })).status, 401);
+  assert.equal(await count("teste-11"), 0);
+});
+
 test("tokens inválidos são recusados", async () => {
   const claims = { sub: "teste-7" };
   assert.equal((await login(await sign(claims, { key: otherKey }))).status, 401);

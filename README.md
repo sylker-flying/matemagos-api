@@ -289,7 +289,7 @@ The ticket follows the student rule: it blocks only after `tickets.validade`; a 
 
 For people who play on their own. Requires `sql/13_contas.sql` and the variables `GOOGLE_CLIENT_ID` (the **web** client id) and `APPLE_CLIENT_ID` (the iOS bundle id).
 
-- `POST /contas/login` `{ "provedor": "google" | "apple", "token", "nonce", "nome" }`: `token` is the provider's ID token, requested with the SHA-256 (hex) of `nonce`; `nome` is only used for Apple. Answers `200` `{ tipo, id, nome, avatar, ticket, assinante }`, `401` invalid token, `503` not configured or provider unavailable.
+- `POST /contas/login` `{ "provedor": "google" | "apple", "token", "nonce", "nome", "aceite" }`: `token` is the provider's ID token, requested with the SHA-256 (hex) of `nonce`; `nome` is only used for Apple. Answers `200` `{ tipo, id, nome, avatar, ticket, assinante }`, `401` invalid token, `503` not configured or provider unavailable. `aceite` tells if the player accepted the policies: with `false`, someone without an account gets `tipo` `nova` and `id` 0, and nothing is stored; the game asks and sends the same login again with `true`. Without the field (older versions of the game) the account is created at once.
 - `GET /contas/:id/acesso`: `200` `{ "assinante" }`, `404` unknown id.
 - `POST /contas/:id/excluir` `{ "provedor", "token", "nonce" }`: deletes the account for good, after a new login at the provider. Answers `204`, `401` invalid token, `403` the token is of someone else, `404` unknown id.
 

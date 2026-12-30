@@ -83,7 +83,7 @@ function registerContas(app, query) {
     try {
       const claims = await verifiedClaims(req, res);
       if (!claims) return undefined;
-      const { provedor, nome } = req.body;
+      const { provedor, nome, aceite } = req.body;
 
       // With an expired school ticket the teacher still gets an own account, to play free or subscribe.
       const email = trustedEmail(provedor, claims);
@@ -101,13 +101,24 @@ function registerContas(app, query) {
       }
 
       // Apple gives the name to the app, only on the first login: a later login must not erase it.
-      const saved = await query(
-        `INSERT INTO contas AS c (provedor, sub, email, nome) VALUES (?, ?, ?, ?)
-         ON CONFLICT (provedor, sub) DO UPDATE SET
-           email = COALESCE(EXCLUDED.email, c.email), nome = COALESCE(EXCLUDED.nome, c.nome), ultimo_acesso = now()
-         RETURNING id`,
-        [provedor, claims.sub, text(claims.email, 254), text(claims.name, 200) ?? text(nome, 200)]
+      const values = [text(claims.email, 254), text(claims.name, 200) ?? text(nome, 200), provedor, claims.sub];
+      let saved = await query(
+        `UPDATE contas SET email = COALESCE(?, email), nome = COALESCE(?, nome), ultimo_acesso = now()
+          WHERE provedor = ? AND sub = ? RETURNING id`,
+        values
       );
+      if (saved.rowCount === 0) {
+        // Not accepted the policies yet: store nothing about this person. The game asks and sends the login again.
+        // Installed versions that do not send "aceite" ask only after the login, so they still get the account now.
+        if (aceite === false) {
+          return res.json({ tipo: "nova", id: 0, nome: values[1], avatar: null, ticket: null, assinante: false });
+        }
+        saved = await query(
+          `INSERT INTO contas (email, nome, provedor, sub) VALUES (?, ?, ?, ?)
+           ON CONFLICT (provedor, sub) DO UPDATE SET ultimo_acesso = now() RETURNING id`,
+          values
+        );
+      }
       const conta = (await query(`${CONTA_SQL} WHERE c.id = ?`, [saved.rows[0].id])).rows[0];
       return res.json({
         tipo: "conta",
