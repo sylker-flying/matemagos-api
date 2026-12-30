@@ -83,3 +83,39 @@ test("a classificação não revela matrículas, e o jogo ainda acha a linha do 
   assert.deepEqual(top.body.map((row) => row.matricula === mine.body.matricula), [false, true]);
   assert.equal(Number(mine.body.rank), 2);
 });
+
+test("muitas matrículas desconhecidas bloqueiam só aquela conexão, certas ou erradas", async () => {
+  const from = async (ip, path, options = {}) =>
+    (await fetch(base + path, { ...options, headers: { "Content-Type": "application/json", "X-Real-IP": ip } })).status;
+
+  // The same mistake many times counts once, and right ones do not count.
+  for (let i = 0; i < 110; i++) assert.equal(await from("10.0.0.1", "/alunos/testealuno9"), 404);
+  for (let i = 0; i < 110; i++) assert.equal(await from("10.0.0.1", "/alunos/testealuno1"), 200);
+
+  // Spread over the routes and sent together, they still share one limit.
+  const tries = await Promise.all(
+    Array.from({ length: 150 }, (_, i) => from("10.0.0.1", i % 2 ? `/alunos/testealunox${i}` : `/partidas?matricula=testealunox${i}`))
+  );
+  assert.equal(tries.filter((status) => status !== 429).length, 99);
+
+  const body = JSON.stringify({ matricula: "testealuno1", deviceId: "a" });
+  for (const [path, options] of [
+    ["/alunos/testealuno1"],
+    ["/direcionamentos/testealuno1"],
+    ["/partidas?matricula=testealuno1"],
+    ["/leaderboard/rank/testealuno1?ticket=teste-alunos"],
+    ["/torneios/1/ranking?matricula=testealuno1"],
+    ["/device-id", { method: "PUT", body }],
+    ["/device-id/reset", { method: "PUT", body }],
+    ["/alunos/testealuno1/stats", { method: "PUT", body }],
+    ["/alunos/testealuno1", { method: "PUT", body }],
+    ["/partidas", { method: "POST", body }],
+    // A matricula in the address does not hide the one in the body.
+    ["/habilidades?matricula=", { method: "POST", body }]
+  ]) {
+    assert.equal(await from("10.0.0.1", path, options), 429, path);
+  }
+
+  assert.equal(await from("10.0.0.2", "/alunos/testealuno1"), 200);
+  assert.equal(await from("10.0.0.1", "/leaderboard/top?ticket=teste-alunos"), 200);
+});

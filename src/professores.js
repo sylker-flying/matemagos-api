@@ -19,19 +19,32 @@ const normalizeEmail = (value) => {
   return email.length <= 254 && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) ? email : null;
 };
 
-// In memory: enough for one instance, and a restart only resets the counters.
-function ipLimiter() {
-  const hits = new Map();
-  return (req, res, next) => {
+// Railway's proxy sends the client address in X-Real-IP.
+const clientIp = (req) => req.get("x-real-ip") || req.ip;
+
+// One entry per IP, dropped after IP_WINDOW_MS. In memory: enough for one instance, and a restart only resets it.
+function ipEntries(create) {
+  const entries = new Map();
+  const get = (req) => {
+    const entry = entries.get(clientIp(req));
+    return entry && entry.until > Date.now() ? entry.value : null;
+  };
+  const getOrCreate = (req) => {
+    const current = get(req);
+    if (current) return current;
     const now = Date.now();
-    // Railway's proxy sends the client address in X-Real-IP.
-    const ip = req.get("x-real-ip") || req.ip;
-    let entry = hits.get(ip);
-    if (!entry || entry.until <= now) {
-      for (const [key, value] of hits) if (value.until <= now) hits.delete(key);
-      entry = { count: 0, until: now + IP_WINDOW_MS };
-      hits.set(ip, entry);
-    }
+    for (const [key, entry] of entries) if (entry.until <= now) entries.delete(key);
+    const value = create();
+    entries.set(clientIp(req), { value, until: now + IP_WINDOW_MS });
+    return value;
+  };
+  return { get, getOrCreate };
+}
+
+function ipLimiter() {
+  const hits = ipEntries(() => ({ count: 0 }));
+  return (req, res, next) => {
+    const entry = hits.getOrCreate(req);
     entry.count += 1;
     if (entry.count > MAX_REQUESTS_PER_IP) {
       return res.status(429).json({ message: "too many requests" });
@@ -198,4 +211,4 @@ function registerProfessores(app, query) {
   });
 }
 
-module.exports = { registerProfessores, ipLimiter, SERVIDOR_SQL };
+module.exports = { registerProfessores, ipLimiter, ipEntries, SERVIDOR_SQL };

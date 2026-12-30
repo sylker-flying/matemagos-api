@@ -5,7 +5,7 @@ const dotenv = require("dotenv");
 const crypto = require("crypto");
 const zlib = require("zlib");
 const { Pool } = require("pg");
-const { registerProfessores } = require("./professores");
+const { registerProfessores, ipEntries } = require("./professores");
 const { registerContas } = require("./contas");
 
 dotenv.config();
@@ -315,6 +315,40 @@ function toStoredDeviceId(deviceId) {
   return hashDeviceId(deviceId);
 }
 
+// A matricula is all a student needs to log in, so nobody may try many of them: after MAX_UNKNOWN_MATRICULAS different
+// unknown ones from an IP, every route that takes a matricula answers 429 until the 15 minutes end, right or wrong.
+// Different ones, so a device repeating the same mistake counts once. High because a whole school can share one address.
+const MAX_UNKNOWN_MATRICULAS = 100;
+const unknownMatriculas = ipEntries(() => new Set());
+
+async function guardMatricula(req, res, next) {
+  // The same place the route reads it from.
+  const raw = req.params.matricula ?? (req.method === "GET" ? req.query.matricula : normalizeMatricula(req.body));
+  const matricula = typeof raw === "string" ? raw.trim() : "";
+  if (!matricula) {
+    return next();
+  }
+
+  const blocked = () => (unknownMatriculas.get(req)?.size ?? 0) >= MAX_UNKNOWN_MATRICULAS;
+  const refuse = () => res.status(429).json({ message: "too many requests" });
+  try {
+    if (blocked()) {
+      return refuse();
+    }
+    const known = await findAlunoByMatricula(matricula, "matricula");
+    // Again after the query, so simultaneous requests cannot pass the limit.
+    if (blocked()) {
+      return refuse();
+    }
+    if (!known) {
+      unknownMatriculas.getOrCreate(req).add(matricula.slice(0, 64));
+    }
+  } catch (error) {
+    return res.status(500).json({ message: error.message });
+  }
+  return next();
+}
+
 app.get("/health", async (_req, res) => {
   try {
     const result = await query("SELECT NOW() AS now");
@@ -324,7 +358,7 @@ app.get("/health", async (_req, res) => {
   }
 });
 
-app.get("/alunos/:matricula", async (req, res) => {
+app.get("/alunos/:matricula", guardMatricula, async (req, res) => {
   try {
     const { matricula } = req.params;
     const selectClause = buildAlunoSelectClause(req.query.select);
@@ -348,7 +382,7 @@ app.get("/alunos/:matricula", async (req, res) => {
   }
 });
 
-app.put("/device-id", async (req, res) => {
+app.put("/device-id", guardMatricula, async (req, res) => {
   try {
     const matricula = normalizeMatricula(req.body || {});
     const deviceId = normalizeDeviceId(req.body?.deviceId);
@@ -383,7 +417,7 @@ app.put("/device-id", async (req, res) => {
   }
 });
 
-app.put("/device-id/reset", async (req, res) => {
+app.put("/device-id/reset", guardMatricula, async (req, res) => {
   try {
     const matricula = normalizeMatricula(req.body || {});
 
@@ -408,7 +442,7 @@ app.put("/device-id/reset", async (req, res) => {
   }
 });
 
-app.put("/alunos/:matricula/stats", async (req, res) => {
+app.put("/alunos/:matricula/stats", guardMatricula, async (req, res) => {
   try {
     const { matricula } = req.params;
     const { pontos, progresso } = req.body;
@@ -440,7 +474,7 @@ app.put("/alunos/:matricula/stats", async (req, res) => {
   }
 });
 
-app.put("/alunos/:matricula", async (req, res) => {
+app.put("/alunos/:matricula", guardMatricula, async (req, res) => {
   try {
     const { matricula } = req.params;
     const {
@@ -576,7 +610,7 @@ app.get("/leaderboard/top", async (req, res) => {
 });
 
 // GET /leaderboard/rank/:matricula  — rank and score for a single player
-app.get("/leaderboard/rank/:matricula", async (req, res) => {
+app.get("/leaderboard/rank/:matricula", guardMatricula, async (req, res) => {
   try {
     const { matricula } = req.params;
     const ticket = typeof req.query.ticket === "string" ? req.query.ticket.trim() : "";
@@ -744,7 +778,7 @@ async function resolveDirection(rawId, matricula, idade = 0) {
 // GET /direcionamentos/:matricula?modo=individual|pvp — active directions of a student in this game.
 // The game asks once when a battle starts and draws `peso` of the questions from `bncc`
 // (all skills, any matrix, are in `habilidades`). A tournament also brings its name, ranking and team.
-app.get("/direcionamentos/:matricula", async (req, res) => {
+app.get("/direcionamentos/:matricula", guardMatricula, async (req, res) => {
   try {
     const matricula = String(req.params.matricula || "").trim();
     const modo = typeof req.query.modo === "string" ? req.query.modo.trim().toLowerCase() : "";
@@ -787,7 +821,7 @@ app.get("/direcionamentos/:matricula", async (req, res) => {
 // GET /torneios/:id/ranking?matricula=… — ranking of an intervention tournament, for one of its participants.
 // Computed by flying.ranking_torneio (migration 20261128_ranking_torneio.sql), the same function Sabido uses.
 // Other students show only the short name; "eu" marks the asking student. Teams are ranked by mean evolution.
-app.get("/torneios/:id/ranking", async (req, res) => {
+app.get("/torneios/:id/ranking", guardMatricula, async (req, res) => {
   try {
     const id = parseDirectionId(req.params.id);
     const matricula = typeof req.query.matricula === "string" ? req.query.matricula.trim() : "";
@@ -977,7 +1011,7 @@ function writeErrorStatus(error) {
   return { status: 500, message: error.message };
 }
 
-app.post("/partidas", async (req, res) => {
+app.post("/partidas", guardMatricula, async (req, res) => {
   try {
     const body = req.body || {};
     const matricula = normalizeMatricula(body);
@@ -1084,7 +1118,7 @@ app.post("/partidas", async (req, res) => {
 });
 
 // GET /partidas?matricula=... — fetch match history for a player
-app.get("/partidas", async (req, res) => {
+app.get("/partidas", guardMatricula, async (req, res) => {
   try {
     const matricula = typeof req.query.matricula === "string" ? req.query.matricula.trim() : "";
     if (!matricula) {
@@ -1112,7 +1146,7 @@ app.get("/partidas", async (req, res) => {
 
 // POST /habilidades — record one skill performance of a match (builds that do not send
 // the answers with the match in POST /partidas).
-app.post("/habilidades", async (req, res) => {
+app.post("/habilidades", guardMatricula, async (req, res) => {
   try {
     const body = req.body || {};
     const matricula = normalizeMatricula(body);
