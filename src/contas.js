@@ -1,7 +1,7 @@
 // Google / Apple login: POST /contas/login. A school teacher (servidores) enters as a teacher; anyone else gets
 // an account in flying.contas. POST /contas/:id/excluir deletes it. Requires sql/13_contas.sql, GOOGLE_CLIENT_ID (web client) and APPLE_CLIENT_ID (bundle id).
 const crypto = require("crypto");
-const { createRemoteJWKSet, jwtVerify, errors } = require("jose");
+const { createRemoteJWKSet, importPKCS8, jwtVerify, SignJWT, errors } = require("jose");
 const { ipLimiter, SERVIDOR_SQL } = require("./professores");
 
 const PROVIDERS = {
@@ -27,6 +27,35 @@ function trustedEmail(provedor, claims) {
   if (!email || !isTrue(claims.email_verified)) return null;
   if (provedor === "google") return email.endsWith("@gmail.com") || claims.hd ? email : null;
   return isTrue(claims.is_private_email) || email.endsWith("@privaterelay.appleid.com") ? null : email;
+}
+
+// Apple requires apps to cancel the "Sign in with Apple" authorization when the account is deleted. The code comes from
+// the login the player just did to confirm, so no Apple token is ever stored here.
+async function revokeApple(codigo) {
+  const { APPLE_TEAM_ID, APPLE_KEY_ID, APPLE_PRIVATE_KEY, APPLE_CLIENT_ID } = process.env;
+  if (!APPLE_TEAM_ID || !APPLE_KEY_ID || !APPLE_PRIVATE_KEY) throw new Error("the Apple key is not configured");
+
+  const secret = await new SignJWT({})
+    .setProtectedHeader({ alg: "ES256", kid: APPLE_KEY_ID })
+    .setIssuer(APPLE_TEAM_ID).setSubject(APPLE_CLIENT_ID).setAudience("https://appleid.apple.com")
+    .setIssuedAt().setExpirationTime("5m")
+    .sign(await importPKCS8(APPLE_PRIVATE_KEY.replace(/\\n/g, "\n").trim(), "ES256"));
+
+  const post = async (path, fields) => {
+    const response = await fetch(`${process.env.APPLE_AUTH_URL || "https://appleid.apple.com/auth"}/${path}`, {
+      method: "POST",
+      body: new URLSearchParams({ client_id: APPLE_CLIENT_ID, client_secret: secret, ...fields }),
+      // Two requests must fit in the 20 seconds the game waits.
+      signal: AbortSignal.timeout(7000)
+    });
+    const body = await response.text();
+    // Only Apple's error code goes to the log, never a token.
+    if (!response.ok) throw new Error(`${path} answered ${response.status} ${/"error"\s*:\s*"(\w+)"/.exec(body)?.[1] ?? ""}`);
+    return body;
+  };
+  const token = JSON.parse(await post("token", { grant_type: "authorization_code", code: codigo })).refresh_token;
+  if (!token) throw new Error("token answered without a refresh token");
+  await post("revoke", { token, token_type_hint: "refresh_token" });
 }
 
 const CONTA_SQL = `
@@ -160,12 +189,23 @@ function registerContas(app, query) {
         req.body.provedor,
         claims.sub
       ]);
-      if (deleted.rowCount > 0) return res.status(204).end();
+      if (deleted.rowCount === 0 && (await query("SELECT 1 FROM contas WHERE id = ?", [id])).rowCount > 0) {
+        return res.status(403).json({ message: "not the owner of this account" });
+      }
 
-      const other = await query("SELECT 1 FROM contas WHERE id = ?", [id]);
-      return other.rowCount > 0
-        ? res.status(403).json({ message: "not the owner of this account" })
-        : res.status(404).json({ message: "account not found" });
+      // The account is already deleted: a failure here must not tell the player otherwise. They can still remove the
+      // game in the settings of their Apple ID. Older versions of the game do not send the code.
+      if (req.body.provedor === "apple") {
+        try {
+          const codigo = text(req.body.codigo, 2000);
+          if (!codigo) throw new Error("the game sent no code");
+          await revokeApple(codigo);
+        } catch (error) {
+          console.error("POST /contas/:id/excluir: Apple authorization not revoked:", error.message);
+        }
+      }
+      // 404 also when the answer of a first try was lost.
+      return deleted.rowCount > 0 ? res.status(204).end() : res.status(404).json({ message: "account not found" });
     } catch (error) {
       console.error("POST /contas/:id/excluir:", error.message);
       return res.status(500).json({ message: "internal error" });

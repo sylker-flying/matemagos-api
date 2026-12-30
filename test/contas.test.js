@@ -4,7 +4,7 @@ const { test, before, after } = require("node:test");
 const assert = require("node:assert/strict");
 const crypto = require("crypto");
 const http = require("http");
-const { generateKeyPair, exportJWK, SignJWT } = require("jose");
+const { generateKeyPair, exportJWK, exportPKCS8, jwtVerify, SignJWT } = require("jose");
 
 const url = process.env.TEST_DATABASE_URL;
 if (!url) {
@@ -18,7 +18,10 @@ const { app, pool } = require("../src/server");
 
 const ID = 990000010;
 const NONCE = "nonce-de-teste-1234567890";
-let server, keyServer, base, privateKey, otherKey;
+let server, keyServer, base, privateKey, otherKey, applePublicKey;
+// Requests received by the fake Apple, and how it answers them.
+let appleCalls = [];
+let appleFails = null;
 
 const cleanup = async () => {
   await pool.query("DELETE FROM flying.contas WHERE sub LIKE 'teste-%'");
@@ -45,9 +48,25 @@ before(async () => {
   privateKey = pair.privateKey;
   otherKey = (await generateKeyPair("RS256")).privateKey;
   const jwk = { ...(await exportJWK(pair.publicKey)), kid: "k1", alg: "RS256", use: "sig" };
-  keyServer = http.createServer((_req, res) => res.setHeader("Content-Type", "application/json").end(JSON.stringify({ keys: [jwk] })));
+  keyServer = http.createServer(async (req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    if (!req.url.startsWith("/auth/")) return res.end(JSON.stringify({ keys: [jwk] }));
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const path = req.url.slice("/auth/".length);
+    appleCalls.push({ path, ...Object.fromEntries(new URLSearchParams(body)) });
+    if (appleFails === path) return res.writeHead(400).end(JSON.stringify({ error: "invalid_grant" }));
+    return res.end(path === "token" ? JSON.stringify({ access_token: "a", refresh_token: "refresh-teste" }) : "");
+  });
   await new Promise((done) => keyServer.listen(0, done));
   process.env.GOOGLE_JWKS_URL = process.env.APPLE_JWKS_URL = `http://127.0.0.1:${keyServer.address().port}/`;
+  process.env.APPLE_AUTH_URL = `${process.env.APPLE_JWKS_URL}auth`;
+  const appleKey = await generateKeyPair("ES256", { extractable: true });
+  applePublicKey = appleKey.publicKey;
+  process.env.APPLE_TEAM_ID = "TIME123456";
+  process.env.APPLE_KEY_ID = "CHAVE12345";
+  // In one line, as some panels save it.
+  process.env.APPLE_PRIVATE_KEY = (await exportPKCS8(appleKey.privateKey)).replaceAll("\n", "\\n");
   await cleanup();
   await pool.query("INSERT INTO flying.tickets (nome, validade) VALUES ('teste-contas', CURRENT_DATE)");
   await pool.query(
@@ -172,4 +191,56 @@ test("só o dono exclui a conta", async () => {
   assert.equal(await remove({ sub: "teste-8" }), 204);
   assert.equal(await exists(), false);
   assert.equal(await remove({ sub: "teste-8" }), 404);
+});
+
+test("apagar a conta Apple cancela a autorização, e uma falha lá não impede a exclusão", async () => {
+  const claims = { sub: "teste-12" };
+  const create = async () => (await apple(claims)).body.id;
+  const exists = async (id) => (await fetch(`${base}/contas/${id}/acesso`)).status === 200;
+  const remove = async (id, extra, who = claims) => {
+    appleCalls = [];
+    const token = await sign(who, { iss: "https://appleid.apple.com", aud: "com.teste.app" });
+    const r = await fetch(`${base}/contas/${id}/excluir`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ provedor: "apple", token, nonce: NONCE, ...extra })
+    });
+    return r.status;
+  };
+
+  let id = await create();
+  // Someone else's login deletes nothing and revokes nothing.
+  assert.equal(await remove(id, { codigo: "codigo-teste" }, { sub: "teste-13" }), 403);
+  assert.equal(appleCalls.length, 0);
+
+  assert.equal(await remove(id, { codigo: "codigo-teste" }), 204);
+  assert.equal(await exists(id), false);
+  assert.deepEqual(appleCalls.map((call) => call.path), ["token", "revoke"]);
+  const [token, revoke] = appleCalls;
+  assert.deepEqual([token.grant_type, token.code, token.client_id], ["authorization_code", "codigo-teste", "com.teste.app"]);
+  assert.deepEqual([revoke.token, revoke.token_type_hint, revoke.client_id], ["refresh-teste", "refresh_token", "com.teste.app"]);
+  const secret = await jwtVerify(token.client_secret, applePublicKey, {
+    issuer: "TIME123456", subject: "com.teste.app", audience: "https://appleid.apple.com"
+  });
+  assert.equal(secret.protectedHeader.kid, "CHAVE12345");
+
+  for (const step of ["token", "revoke"]) {
+    id = await create();
+    appleFails = step;
+    assert.equal(await remove(id, { codigo: "codigo-teste" }), 204, step);
+    assert.equal(await exists(id), false);
+  }
+  appleFails = null;
+
+  // Installed versions send no code.
+  id = await create();
+  assert.equal(await remove(id), 204);
+  assert.equal(appleCalls.length, 0);
+
+  id = await create();
+  const key = process.env.APPLE_PRIVATE_KEY;
+  delete process.env.APPLE_PRIVATE_KEY;
+  assert.equal(await remove(id, { codigo: "codigo-teste" }), 204);
+  process.env.APPLE_PRIVATE_KEY = key;
+  assert.equal(appleCalls.length, 0);
 });
